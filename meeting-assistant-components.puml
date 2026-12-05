@@ -1,0 +1,153 @@
+﻿@startuml
+' =============================================================================
+'  Meeting Assistant - Диаграмма компонентов  [ Задача 5 ]
+'  Логическая архитектура и зависимости. 100% self-hosted, без облачных LLM/ASR.
+'  Нотация UML:
+'    - компонент РЕАЛИЗУЕТ свой интерфейс      (..|>)
+'    - клиент ЗАВИСИТ от этого интерфейса      (..>)
+'  Интерфейсы показаны классификаторами со стереотипом «interface».
+' =============================================================================
+title Meeting Assistant — Диаграмма компонентов (собственный контур)
+
+skinparam componentStyle rectangle
+skinparam linetype ortho
+skinparam shadowing false
+skinparam defaultFontSize 11
+skinparam nodesep 80
+skinparam ranksep 70
+skinparam packageStyle rectangle
+skinparam packageTitleBackgroundColor #F5F5F5
+
+skinparam package {
+  BackgroundColor #F5F5F5
+  BorderColor #546E7A
+}
+skinparam component {
+  BackgroundColor #E3F2FD
+  BorderColor #1565C0
+}
+skinparam database {
+  BackgroundColor #E8F5E9
+  BorderColor #2E7D32
+}
+
+' ------------------------------ Клиентский слой ------------------------------
+package "Клиентский слой" as CL {
+  component "Веб-браузер" as Browser
+  component "Веб-интерфейс\n(Next.js 16 / React 19, SSR)" as FE
+  component "IApi" as IApi <<interface>> #FFF8E1
+}
+
+' ------------------------- Слой бэкенда (Python / FastAPI) -------------------------
+package "Слой бэкенда (Python / FastAPI)" as BL {
+  component "Оркестратор\nконвейера" as Orch
+  component "API-шлюз\n(REST / валидация)" as API
+  component "Очередь задач\nи GPU-воркер\n(одна встреча за раз)" as Queue
+  component "IJob" as IJob <<interface>> #FFF8E1
+  component "Детерминированный\nвалидатор пробелов" as Gap
+  component "Сборщик\nпротокола DOCX" as Docx
+}
+
+' ------------------- Слой локального ML-инференса (изолированный) -------------------
+package "Слой локального ML-инференса (изолированный)" as ML {
+  component "Сервис ASR\n(faster-whisper)" as ASR
+  component "Сервис диаризации\n(pyannote)" as Diar
+  component "Локальный\nLLM-движок (llama.cpp)" as LLM
+  component "IAsr" as IAsr <<interface>> #FFF8E1
+  component "IDiar" as IDiar <<interface>> #FFF8E1
+  component "ILlm" as ILlm <<interface>> #FFF8E1
+}
+
+' ------------------------------ Слой данных и хранения ------------------------------
+package "Слой данных и хранения" as DS {
+  component "IDb" as IDb <<interface>> #FFF8E1
+  component "IS3" as IS3 <<interface>> #FFF8E1
+  database "PostgreSQL" as PG
+  database "MinIO\n(S3-хранилище)" as S3
+}
+
+' Подсказки порядка (не отрисовываются).
+' Слой данных размещён под бэкендом: PlantUML не учитывает
+' BL -[hidden]down-> DS (пакет уже размещён по горизонтали),
+' поэтому вниз слой тянет скрытая цепочка «очередь → API-шлюз →
+' интерфейс данных», а сборщик DOCX подтягивает к себе правый край
+' слоя (Docx → IS3). Интерфейсы IDb / IS3 держим на верхней границе
+' слоя: к ним и приходят пунктиры от бэкенда, базы стоят под ними,
+' и связи остаются короткими вертикалями, а не дугами вокруг ML-слоя.
+CL -[hidden]right-> BL
+BL -[hidden]right-> ML
+' Слой данных стоит прямо под бэкендом: API-шлюз и очередь — его
+' главные клиенты, поэтому короткие связи идут вниз, а не вокруг ML-слоя.
+Queue -[hidden]down-> API
+API -[hidden]down-> IDb
+Docx -[hidden]down-> IS3
+IDb -[hidden]down-> PG
+IS3 -[hidden]down-> S3
+' IJob — справа от очереди: реализация короткая, а зависимости
+' API и оркестратора подходят к контракту сверху.
+IJob -[hidden]right-> Queue
+' Интерфейсы ML-слоя — над сервисами, как IDb / IS3 над базами.
+' Порядок сервисов по конвейеру: ASR -> диаризация -> LLM.
+IAsr -[hidden]down-> ASR
+IDiar -[hidden]down-> Diar
+ILlm -[hidden]down-> LLM
+ASR -[hidden]right-> Diar
+Diar -[hidden]right-> LLM
+IAsr -[hidden]right-> IDiar
+IDiar -[hidden]right-> ILlm
+
+' --------------------------------- Связи ---------------------------------
+' Клиент -> бэкенд
+Browser --> FE : <<HTTPS>>
+FE ..> IApi : <<HTTPS / REST>>
+API ..|> IApi
+
+' Внутри бэкенда.
+' Контракт задач IJob принадлежит очереди: она его реализует;
+' интерфейс стоит вплотную к очереди, поэтому стрелка реализации короткая.
+' Оркестратор и API-шлюз — клиенты контракта, они от него зависят.
+API ..> IJob : <<REST>>
+Orch ..> IJob
+Queue .left.|> IJob
+Orch --> Queue : в\nочередь
+
+' Очередь ведёт последовательный ML-конвейер
+Queue ..> IAsr : аудио
+IAsr <|.. ASR
+Queue ..> IDiar
+IDiar <|.. Diar
+Queue ..> ILlm : транскрипт
+ILlm <|.. LLM
+
+' Очередь -> внутренние сервисы бэкенда
+Queue --> Gap : проверка полей
+Queue --> Docx
+
+' Бэкенд -> PostgreSQL
+' Пять пунктиров сходятся в верхнюю кромку слоя данных, поэтому подписи
+' на них не ставим: смысл читается по интерфейсам IDb / IS3, а текстом
+' он раскрыт в разделе «Описание слоя данных».
+API .down.> IDb
+Queue .down.> IDb
+PG ..|> IDb
+
+' Бэкенд -> S3 (MinIO)
+API .down.> IS3
+Queue .down.> IS3
+Docx .down.> IS3
+S3 ..|> IS3
+
+note bottom of Gap
+  Детерминированное правило: у каждого
+  поручения должен быть ответственный
+  и срок, иначе оно получает пометку
+  «Требует уточнения».
+end note
+
+note bottom of LLM
+  Веса моделей выгружаются
+  между этапами: одна T4 16 ГБ
+  не уходит в CUDA OOM.
+end note
+
+@enduml

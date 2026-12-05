@@ -1,0 +1,192 @@
+@startuml
+' =============================================================================
+'  Meeting Assistant - Logical Data Model
+'  Storage: PostgreSQL (metadata, transcript, protocol) + MinIO (audio/video,
+'  DOCX exports). The task queue is a table in PostgreSQL - no external broker.
+'  Auth is out of MVP scope, so there are no user / role / audit entities.
+'  Enum values are documented in the "Описание слоя данных" section.
+' =============================================================================
+title Meeting Assistant — Логическая модель данных (MVP)
+
+hide circle
+skinparam linetype polyline
+skinparam shadowing false
+skinparam defaultFontSize 11
+skinparam nodesep 40
+skinparam ranksep 60
+
+entity "Встреча\n(Meeting)" as Meeting {
+  *id : uuid
+  --
+  title : text
+  participants : text
+  template_name : text
+  created_at : timestamp
+  status : enum
+}
+
+entity "Источник\n(Source)" as Source {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  kind : enum
+  detected_type : enum
+  original_name : text
+  s3_key : text
+  size_bytes : bigint
+  duration_sec : int
+  checksum : text
+}
+
+entity "Задача обработки\n(Job)" as Job {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  status : enum
+  stage : enum
+  progress_part : int
+  progress_total : int
+  attempts : int
+  started_at : timestamp
+  finished_at : timestamp
+  error : text
+}
+
+entity "Сохранённый этап\n(StageCheckpoint)" as Checkpoint {
+  *id : uuid
+  --
+  #job_id : uuid
+  stage : enum
+  part_no : int
+  payload : jsonb
+  created_at : timestamp
+}
+
+entity "Говорящий\n(Speaker)" as Speaker {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  label : text
+  display_name : text
+}
+
+entity "Сегмент расшифровки\n(Segment)" as Segment {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  #speaker_id : uuid
+  start_sec : float
+  end_sec : float
+  text : text
+  confidence : float
+}
+
+entity "Решение\n(Decision)" as Decision {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  #segment_id : uuid
+  #protocol_id : uuid
+  text : text
+  confirmed : bool
+}
+
+entity "Поручение\n(Assignment)" as Assignment {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  #segment_id : uuid
+  #protocol_id : uuid
+  text : text
+  assignee : text
+  due_date : date
+  due_inferred : bool
+  status : enum
+}
+
+entity "Пробел поручения\n(Gap)" as Gap {
+  *id : uuid
+  --
+  #assignment_id : uuid
+  type : enum
+  detected_by : enum
+  resolved : bool
+}
+
+entity "Маркер поручения\n(MarkerHit)" as Marker {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  #segment_id : uuid
+  marker : text
+  #assignment_id : uuid
+}
+
+entity "Резюме встречи\n(Summary)" as Summary {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  text : text
+}
+
+entity "SWOT-пункт\n(SwotItem)" as Swot {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  category : enum
+  text : text
+}
+
+entity "Протокол\n(Protocol)" as Protocol {
+  *id : uuid
+  --
+  #meeting_id : uuid
+  version : int
+  status : enum
+  created_at : timestamp
+}
+
+entity "Экспорт DOCX\n(ProtocolExport)" as Export {
+  *id : uuid
+  --
+  #protocol_id : uuid
+  format : enum
+  s3_key : text
+  size_bytes : bigint
+  checksum : text
+  created_at : timestamp
+}
+
+Meeting ||--o{ Source : содержит
+Meeting ||--o{ Job : обрабатывается
+Meeting ||--o{ Speaker : имеет
+Meeting ||--o{ Segment : расшифровывается
+Meeting ||--o| Summary : имеет
+Meeting ||--o{ Swot : анализируется
+Meeting ||--o{ Protocol : версионируется
+
+Job ||--o{ Checkpoint : сохраняет
+
+Speaker ||--o{ Segment : произносит
+Segment ||--o{ Decision : обосновывает
+Segment ||--o{ Assignment : обосновывает
+Segment ||--o{ Marker : содержит
+
+Protocol ||--o{ Decision : включает
+Protocol ||--o{ Assignment : включает
+
+Assignment ||--o{ Gap : имеет
+Marker }o--o| Assignment : покрыт
+
+Protocol ||--o{ Export : выгружается
+
+note bottom of Checkpoint
+  Инкрементальный прогресс (NFR-3): части стадий
+  пишутся отдельными записями, поэтому рестарт
+  воркера не обнуляет уже выполненную работу.
+end note
+
+' Версия протокола фиксирует состав решений и поручений: сущность входит
+' в версию через protocol_id, а segment_id остаётся источником формулировки.
+
+@enduml

@@ -1,0 +1,158 @@
+﻿@startuml
+' =============================================================================
+'  Meeting Assistant - Диаграмма развёртывания  [ Задача 6 ]
+'  Физическая инфраструктура и контур доставки. 100% self-hosted.
+'  GitHub хранит ТОЛЬКО исходники и workflow; runner, который их забирает,
+'  находится внутри серверного контура, поэтому данные встреч не пересекают границу.
+' =============================================================================
+title Meeting Assistant — Диаграмма развёртывания (on-premise / self-hosted)
+
+skinparam linetype polyline
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontSize 11
+skinparam nodesep 30
+skinparam ranksep 45
+
+skinparam node {
+  BackgroundColor #E3F2FD
+  BorderColor #1565C0
+}
+skinparam database {
+  BackgroundColor #E8F5E9
+  BorderColor #2E7D32
+}
+skinparam cloud {
+  BackgroundColor #FFF3E0
+  BorderColor #EF6C00
+}
+skinparam artifact {
+  BackgroundColor #F3E5F5
+  BorderColor #8E24AA
+}
+skinparam package {
+  BackgroundColor #FAFAFA
+  BorderColor #455A64
+  BorderStyle dashed
+}
+skinparam packageStyle rectangle
+
+' ------------------------------ Рабочая станция ------------------------------
+node "Рабочая станция пользователя" as WS {
+  node "ПК пользователя" as PC {
+    artifact "браузер\n(React-интерфейс)" as Browser
+  }
+}
+
+' -------------------- CI/CD: только внешний репозиторий --------------------
+cloud "GitHub\n(репозиторий исходников + workflow)" as GH {
+  artifact "репозиторий\n(исходники + workflow)" as Repo
+}
+
+' --------------- Серверный контур организации ---------------
+package "\nСерверный контур организации (on-premise)" as PERIM {
+  node "Self-hosted runner\n(агент CI/CD внутри серверного контура)" as Runner {
+    artifact "проверки и тесты" as Build
+    artifact "развёртывание\ndocker compose" as Deploy
+  }
+
+  node "Продовый сервер" as PROD {
+
+    node "Обратный прокси\n(Nginx · TLS)" as Proxy {
+      artifact "TLS-сертификаты" as Certs
+    }
+
+    node "Docker Engine (CPU-контейнеры)" as CPU {
+      node "nextjs-frontend" as FE
+      node "fastapi-backend" as BE
+      node "task-worker" as Worker
+      artifact "образы:\nfrontend / backend / worker" as Images
+    }
+
+    node "GPU-подсистема\n(NVIDIA T4 16 ГБ + CUDA)" as GPU {
+      node "llama-cpp-server" as Llama
+      node "whisper-pyannote-worker" as Whisper
+      node "«device»\nNVIDIA T4\n(16 ГБ VRAM)" as T4
+      artifact "веса GGUF / STT / pyannote\n(локальные, читают оба воркера)" as Weights
+    }
+
+    node "Постоянное хранилище" as STORE {
+      database "PostgreSQL 16\n(том)" as PG
+      database "MinIO\nS3-хранилище (том)" as S3
+    }
+
+    node "Наблюдаемость" as OPS {
+      node "Prometheus + Grafana\n(VRAM / очередь / задержка)" as Mon
+    }
+  }
+
+  ' Копии лежат вне продового сервера: отказ диска не уносит их с собой.
+  database "Сервер резервных копий\n(NAS, вне прода)\nдамп PG + снапшот S3" as Backup
+}
+
+' ------------------------------ Подсказки раскладки ------------------------------
+WS -[hidden]down-> PROD
+PERIM -[hidden]right-> GH
+Runner -[hidden]right-> PROD
+CPU -[hidden]right-> GPU
+STORE -[hidden]right-> OPS
+CPU -[hidden]down-> STORE
+GPU -[hidden]down-> OPS
+
+' ------------------------------ Связи (протоколы) ------------------------------
+' Клиент -> серверный контур
+Browser --> Proxy : <<HTTPS / TLS>>
+
+' Контур доставки: внутренний runner САМ опрашивает GitHub (только метаданные)
+' и разворачивает всё на продовом сервере — одна связь на весь узел.
+Runner ..> GH : опрос\nисходников
+' Пустые строки перед подписью сдвигают её вниз по вертикали,
+' чтобы она не стояла вплотную к «опрос исходников».
+Runner ..> PROD : \n\n\nразвёртывание
+
+' Обратный прокси -> контейнеры
+Proxy --> FE : <<HTTP>>
+Proxy --> BE : <<HTTP /api>>
+FE --> BE : <<REST>>
+
+' Бэкенд -> воркеры (обмен через таблицу очереди в PostgreSQL, прямого канала нет)
+Worker --> Whisper : <<TCP/IP>>
+Worker --> Llama : <<TCP/IP>>
+
+' Воркеры читают веса моделей с локального диска.
+' Обе связи вели бы к одному артефакту и пересекались бы с CUDA-линиями,
+' поэтому вместо двух пунктиров факт чтения указан в подписи артефакта.
+' Whisper ..> Weights : читает
+' Llama ..> Weights : читает
+
+' Воркеры -> GPU (CUDA)
+Whisper --> T4 : <<CUDA>>
+Llama --> T4 : <<CUDA>>
+
+' Бэкенд / воркеры -> хранилище
+BE --> PG : <<SQL>>
+BE --> S3 : <<S3 API>>
+Worker --> PG : <<SQL>>
+Worker --> S3 : <<S3 API>>
+
+' Мониторинг и резервное копирование
+BE ..> Mon : метрики
+Worker ..> Mon : метрики
+PG ..> Backup : ежесуточный дамп
+S3 ..> Backup : синхронизация
+
+note bottom of GH
+  Через эту границу проходят только
+  исходный код и метаданные сборки.
+  Аудио, расшифровки и протоколы
+  никогда не покидают серверный контур.
+end note
+
+note bottom of PG
+  Очередь задач — таблица в PostgreSQL:
+  отдельного брокера нет. Бэкенд ставит
+  задачу, воркер забирает её и пишет
+  прогресс и результаты обратно.
+end note
+
+@enduml
